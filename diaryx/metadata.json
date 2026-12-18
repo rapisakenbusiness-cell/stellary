@@ -1,0 +1,6 @@
+{
+  "name": "Stellary",
+  "description": "A personal 3D galaxy diary and rant universe where every saved entry launches into space as a star, planet, or nebula.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
