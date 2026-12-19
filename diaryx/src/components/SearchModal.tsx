@@ -94,7 +94,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
         <div className="relative z-10 flex flex-col min-h-0">
           <div className="flex items-center justify-between gap-2 mb-3">
             <span className="font-serif-title text-xl font-semibold text-[#1f2233]">
-              find a star
+              {pages.length === 1 ? '1 star in the galaxy' : `${pages.length} stars in the galaxy`}
             </span>
             <button
               type="button"
