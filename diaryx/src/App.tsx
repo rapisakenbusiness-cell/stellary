@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, Search } from 'lucide-react';
 import { ReadPageModal } from './components/ReadPageModal';
 import { SearchModal } from './components/SearchModal';
@@ -10,12 +10,11 @@ import {
   deleteProfileEntry,
   loadProfileEntries,
   loadUserProfile,
-  saveProfileEntries,
   saveUserProfile,
 } from './lib/localStore';
 import {
   deleteEntryFromDb,
-  fetchEntriesFromDb,
+  fetchPublicEntriesFromDb,
   saveEntryToDb,
   syncProfileToDb,
 } from './lib/supabaseSync';
@@ -24,27 +23,57 @@ import {
   type SkyKind,
   type SkyPage,
   type UserProfile,
+  hashString,
   placeNewSkyPage,
 } from './types/galaxy';
 
-function mergeSkyPages(local: SkyPage[], remote: SkyPage[]): SkyPage[] {
+function mergeSkyPages(ownLocal: SkyPage[], publicRemote: SkyPage[]): SkyPage[] {
   const map = new Map<string, SkyPage>();
-  for (const item of remote) map.set(item.id, item);
-  for (const item of local) {
-    if (!map.has(item.id)) map.set(item.id, item);
+  for (const item of publicRemote) {
+    map.set(item.id, item);
+  }
+  for (const item of ownLocal) {
+    const existing = map.get(item.id);
+    if (!existing) {
+      map.set(item.id, { ...item, isOwner: true });
+    } else if (!existing.isOwner) {
+      map.set(item.id, { ...existing, isOwner: true });
+    }
   }
   return Array.from(map.values()).sort(
     (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
   );
 }
 
-export default function App() {
-  const initialProfile = loadUserProfile();
+// Cheap signature so the 30s poll doesn't rebuild the whole 3D sky when nothing changed
+function pagesSignature(list: SkyPage[]): string {
+  return list
+    .map((p) =>
+      [
+        p.id,
+        p.x,
+        p.y,
+        p.seed,
+        p.color,
+        p.kind,
+        p.mood,
+        p.text,
+        (p.tags ?? []).join(','),
+        p.photoDataUrl ? p.photoDataUrl.length : 0,
+        p.isOwner ? 1 : 0,
+      ].join('|'),
+    )
+    .join('\n');
+}
 
-  const [profile, setProfile] = useState<UserProfile | null>(initialProfile);
-  const [pages, setPages] = useState<SkyPage[]>(() =>
-    initialProfile ? loadProfileEntries(initialProfile.email) : [],
-  );
+export default function App() {
+  // Read the saved profile once, not on every render
+  const [profile, setProfile] = useState<UserProfile | null>(() => loadUserProfile());
+  const [ownEntries, setOwnEntries] = useState<SkyPage[]>(() => {
+    const saved = loadUserProfile();
+    return saved ? loadProfileEntries(saved.email) : [];
+  });
+  const [remotePages, setRemotePages] = useState<SkyPage[]>([]);
   const [fontsReady, setFontsReady] = useState(false);
 
   const [writeOpen, setWriteOpen] = useState(false);
@@ -52,6 +81,14 @@ export default function App() {
   const [selectedPage, setSelectedPage] = useState<SkyPage | null>(null);
 
   const skyRef = useRef<SkyCanvasHandle | null>(null);
+  // Ids deleted this session, so a slow poll can't bring them back
+  const deletedIdsRef = useRef<Set<string>>(new Set());
+  const profileEmail = profile ? profile.email.trim().toLowerCase() : null;
+
+  const pages = useMemo(
+    () => mergeSkyPages(ownEntries, remotePages),
+    [ownEntries, remotePages],
+  );
 
   useEffect(() => {
     let active = true;
@@ -82,20 +119,39 @@ export default function App() {
 
   useEffect(() => {
     if (!profile) return;
-    let active = true;
     void syncProfileToDb(profile);
-    void fetchEntriesFromDb(profile.email).then((remote) => {
-      if (!active || !remote) return;
-      setPages((prev) => {
-        const merged = mergeSkyPages(prev, remote);
-        saveProfileEntries(profile.email, merged);
-        return merged;
+  }, [profile]);
+
+  useEffect(() => {
+    let active = true;
+
+    const refreshPublicSky = () => {
+      void fetchPublicEntriesFromDb(profileEmail).then((remote) => {
+        if (!active || !remote) return;
+        const deleted = deletedIdsRef.current;
+        const next = deleted.size > 0 ? remote.filter((p) => !deleted.has(p.id)) : remote;
+        // Keep the same array if nothing changed -> no 3D rebuild
+        setRemotePages((prev) => (pagesSignature(prev) === pagesSignature(next) ? prev : next));
       });
-    });
+    };
+
+    refreshPublicSky();
+
+    const intervalId = window.setInterval(() => {
+      if (!document.hidden) refreshPublicSky();
+    }, 30000);
+
+    const handleVisibility = () => {
+      if (!document.hidden) refreshPublicSky();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
     return () => {
       active = false;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [profile]);
+  }, [profileEmail]);
 
   const handleEnterWelcome = ({
     username,
@@ -111,7 +167,7 @@ export default function App() {
     };
     saveUserProfile(nextProfile);
     setProfile(nextProfile);
-    setPages(loadProfileEntries(nextProfile.email));
+    setOwnEntries(loadProfileEntries(nextProfile.email));
   };
 
   const handleSendPage = async (payload: {
@@ -126,56 +182,73 @@ export default function App() {
   }) => {
     if (!profile) return null;
     const { x, y } = placeNewSkyPage(pages);
-    const created = createProfileEntry(
-      profile,
-      {
-        title: payload.title,
-        kind: payload.kind,
-        mood: payload.mood,
-        color: payload.color,
-        text: payload.text,
-        tags: payload.tags,
-        authorName: payload.authorName,
-        x,
-        y,
-        photoDataUrl: payload.photoDataUrl,
-      },
-      pages,
-    );
-    setPages((prev) => [created, ...prev]);
+    const created: SkyPage = {
+      ...createProfileEntry(
+        profile,
+        {
+          title: payload.title,
+          kind: payload.kind,
+          mood: payload.mood,
+          color: payload.color,
+          text: payload.text,
+          tags: payload.tags,
+          authorName: payload.authorName,
+          x,
+          y,
+          photoDataUrl: payload.photoDataUrl,
+        },
+        ownEntries,
+      ),
+      isOwner: true,
+    };
+    setOwnEntries((prev) => [created, ...prev]);
+    setRemotePages((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
     void saveEntryToDb(profile, created);
     skyRef.current?.launchToPage(created);
-    const scr = skyRef.current?.toScreen(created.x, created.y, created.seed);
+    // Same seed fallback the 3D canvas uses, so the screen position matches
+    const scr = skyRef.current?.toScreen(
+      created.x,
+      created.y,
+      created.seed || hashString(created.id),
+    );
     return {
       screenX: scr?.x ?? window.innerWidth / 2,
       screenY: scr?.y ?? window.innerHeight / 2,
     };
   };
 
+  const isOwnedByViewer = (page: SkyPage | null): boolean => {
+    if (!page || !profileEmail) return false;
+    if (typeof page.isOwner === 'boolean') return page.isOwner;
+    return page.userId.trim().toLowerCase() === profileEmail;
+  };
+
   const handleTearOut = async (page: SkyPage) => {
-    if (!profile) return;
-    const next = deleteProfileEntry(profile.email, page.id, pages);
-    setPages(next);
+    if (!profile || !isOwnedByViewer(page)) return;
+    deletedIdsRef.current.add(page.id);
+    const nextOwn = deleteProfileEntry(profile.email, page.id, ownEntries);
+    setOwnEntries(nextOwn);
+    setRemotePages((prev) => prev.filter((p) => p.id !== page.id));
+    setSelectedPage((cur) => (cur && cur.id === page.id ? null : cur));
     void deleteEntryFromDb(profile.email, page.id);
   };
 
-  const currentUserId = profile ? profile.email.trim().toLowerCase() : null;
   const isModalOpen =
     !profile || writeOpen || searchOpen || Boolean(selectedPage);
 
   const starCounterText =
     pages.length === 0
-      ? 'nothing up here yet. your first rant will be the first star.'
+      ? 'nothing up here yet. be the first star.'
       : pages.length === 1
-        ? '1 star'
-        : `${pages.length} stars`;
+        ? '1 star in the galaxy'
+        : `${pages.length} stars in the galaxy`;
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#02030a]">
       <SkyCanvas
         ref={skyRef}
-        pages={profile ? pages : []}
-        currentUserId={currentUserId}
+        pages={pages}
+        currentUserId={profileEmail}
         interactive={!isModalOpen}
         onSelectPage={(p) => {
           skyRef.current?.focusPage(p);
@@ -230,6 +303,7 @@ export default function App() {
 
       <ReadPageModal
         page={selectedPage}
+        canDelete={isOwnedByViewer(selectedPage)}
         onClose={() => setSelectedPage(null)}
         onTearOut={handleTearOut}
       />
