@@ -48,6 +48,14 @@ const _asteroidPos = new THREE.Vector3();
 const _asteroidQuat = new THREE.Quaternion();
 const _asteroidEuler = new THREE.Euler();
 const _asteroidScale = new THREE.Vector3();
+// Reusable per-frame temporaries (avoid GC hitches on mobile)
+const _followCam = new THREE.Vector3();
+const _idleOffset = new THREE.Vector3();
+const _lookTmp = new THREE.Vector3();
+const _ringPos = new THREE.Vector3();
+
+// One consistent seed for every place a page's 3D position is computed
+const pageSeed = (p: SkyPage): number => p.seed || hashString(p.id);
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -61,6 +69,20 @@ function detectSoftwareWebGL(): boolean {
     return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
   } catch {
     return false;
+  }
+}
+
+function disposeGroup(grp: THREE.Group) {
+  while (grp.children.length > 0) {
+    const child = grp.children[0];
+    grp.remove(child);
+    child.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.geometry) mesh.geometry.dispose();
+      const mat = mesh.material;
+      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+      else if (mat) mat.dispose();
+    });
   }
 }
 
@@ -152,6 +174,9 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
   const onSelectRef = useRef(onSelectPage);
   onSelectRef.current = onSelectPage;
 
+  // Cache of photo textures so rebuilds don't reload / leak them
+  const photoTexCache = useRef(new Map<string, { url: string; tex: THREE.Texture }>());
+
   const sceneRef = useRef<{
     renderer: THREE.WebGLRenderer;
     composer: EffectComposer | null;
@@ -176,6 +201,8 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     shipBoostUntil: number;
     lastUserInteract: number;
     maxAnisotropy: number;
+    glowTex: THREE.CanvasTexture;
+    sparkleTex: THREE.CanvasTexture;
     spawnLaunchTrail: (targetLocal: THREE.Vector3, colorHex: string) => void;
   } | null>(null);
 
@@ -201,7 +228,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       if (!s) return;
       s.introActive = false;
       s.followShipUntil = 0;
-      const local = mapEntryToGalaxy3D(page.x, page.y, page.seed);
+      const local = mapEntryToGalaxy3D(page.x, page.y, pageSeed(page));
       _worldPos.set(local.x, local.y, local.z);
       s.galaxyGroup.localToWorld(_worldPos);
 
@@ -218,7 +245,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       s.introActive = false;
       s.followShipUntil = 0;
       s.shipBoostUntil = performance.now() / 1000 + 2.8;
-      const local = mapEntryToGalaxy3D(page.x, page.y, page.seed);
+      const local = mapEntryToGalaxy3D(page.x, page.y, pageSeed(page));
       const localVec = new THREE.Vector3(local.x, local.y, local.z);
       s.spawnLaunchTrail(localVec, page.color);
 
@@ -261,7 +288,10 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     scene.background = new THREE.Color(0x010206);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
-    scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    const roomEnv = new RoomEnvironment();
+    const envRT = pmrem.fromScene(roomEnv, 0.04);
+    scene.environment = envRT.texture;
+    roomEnv.dispose();
     pmrem.dispose();
 
     const camera = new THREE.PerspectiveCamera(
@@ -284,6 +314,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     controls.minDistance = 8.5;
     controls.maxDistance = 195;
     controls.target.set(0, 0, 0);
+    controls.enabled = interactiveRef.current;
 
     controls.addEventListener('start', () => {
       if (sceneRef.current) {
@@ -338,7 +369,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     const sparkleTex = createSparkleTexture();
 
     // =========================================================================
-    // 1. RICHER SPIRAL GALAXY (40k desktop / 15k mobile, dust lanes, tilt, differential rotation)
+    // 1. RICHER SPIRAL GALAXY
     // =========================================================================
     const galaxyGroup = new THREE.Group();
     galaxyGroup.rotation.x = 0.23;
@@ -369,9 +400,8 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       const armAngle = ((i % armCount) / armCount) * Math.PI * 2;
       const spinAngle = r * 0.175;
 
-      // Thicker & fuller arms near core, tapering toward edges
       const armWidth = 0.45 + 1.9 * (1 - rNorm) + rNorm * 2.2;
-      const gauss = () => (Math.random() + Math.random() - 1);
+      const gauss = () => Math.random() + Math.random() - 1;
       const rx = gauss() * armWidth;
       const ry = gauss() * (2.8 * (1 - rNorm * 0.72) + 0.35);
       const rz = gauss() * armWidth;
@@ -417,7 +447,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     const galaxyPoints = new THREE.Points(galGeo, galShaderMat);
     galaxyGroup.add(galaxyPoints);
 
-    // Second layer: dark brown-purple dust lanes hugging the inner curve of the spiral arms
+    // Dust lanes
     const dustLaneCount = isMobile ? 2200 : 6200;
     const lanePos = new Float32Array(dustLaneCount * 3);
     const laneCol = new Float32Array(dustLaneCount * 3);
@@ -462,7 +492,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     const dustLanePoints = new THREE.Points(laneGeo, laneMat);
     galaxyGroup.add(dustLanePoints);
 
-    // Flattened glowing disk plane (subtle, non-washing) + smaller warm core
+    // Flattened glowing disk + warm core
     const diskGeo = new THREE.CircleGeometry(28, 64);
     diskGeo.rotateX(-Math.PI / 2);
     const diskMat = new THREE.MeshBasicMaterial({
@@ -498,7 +528,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     });
 
     // =========================================================================
-    // 2. VOLUMETRIC-LOOKING SWIRLING NEBULAE (low opacity, behind galaxy)
+    // 2. SWIRLING NEBULAE
     // =========================================================================
     const nebulaGroup = new THREE.Group();
     scene.add(nebulaGroup);
@@ -557,7 +587,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     });
 
     // =========================================================================
-    // 3. DEEP-SPACE TWINKLING STARFIELD + DRIFTING SPACE DUST
+    // 3. STARFIELD + SPACE DUST
     // =========================================================================
     const bgCount = isMobile ? 2000 : 4800;
     const bgPos = new Float32Array(bgCount * 3);
@@ -626,7 +656,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     const bgStars = new THREE.Points(bgGeo, bgShaderMat);
     scene.add(bgStars);
 
-    // Floating space dust
     const dustCount = isMobile ? 700 : 1800;
     const dustPos = new Float32Array(dustCount * 3);
     for (let i = 0; i < dustCount; i++) {
@@ -649,7 +678,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     scene.add(spaceDust);
 
     // =========================================================================
-    // 4. FULL SOLAR SYSTEM: SUN + 9 PROCEDURAL PLANETS + MOON + SATURN PARTICLE RING + ASTEROID BELT
+    // 4. SOLAR SYSTEM
     // =========================================================================
     const solarSystemGroup = new THREE.Group();
     scene.add(solarSystemGroup);
@@ -657,7 +686,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     const planetSphereGeo = new THREE.SphereGeometry(1, isMobile ? 24 : 34, isMobile ? 24 : 34);
     const planetMaterials: THREE.ShaderMaterial[] = [];
 
-    // Glowing Sun-like Star with soft flares
     const sunMat = createPlanetShaderMaterial('sun', sunPos);
     planetMaterials.push(sunMat);
     const sunGroup = new THREE.Group();
@@ -730,6 +758,8 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
 
     let oceanPlanetGroup: THREE.Group | null = null;
     let desertPlanetGroup: THREE.Group | null = null;
+    const ringGeos: THREE.BufferGeometry[] = [];
+    const ringMats: THREE.Material[] = [];
 
     planetConfigs.forEach((cfg) => {
       const mat = createPlanetShaderMaterial(cfg.variant, sunPos);
@@ -744,7 +774,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       if (cfg.variant === 'ocean') oceanPlanetGroup = grp;
       if (cfg.variant === 'desert') desertPlanetGroup = grp;
 
-      // Saturn-like tilted ring made of thousands of particles
       if (cfg.variant === 'ringed') {
         const ringCount = isMobile ? 1100 : 3200;
         const ringPos = new Float32Array(ringCount * 3);
@@ -755,7 +784,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
 
         for (let i = 0; i < ringCount; i++) {
           const band = Math.random();
-          // Cassini-style gap in middle
           const r =
             band < 0.45
               ? cfg.radius * (1.42 + Math.random() * 0.45)
@@ -783,6 +811,8 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
           opacity: 0.88,
           depthWrite: false,
         });
+        ringGeos.push(ringGeo);
+        ringMats.push(ringMat);
         const ringPts = new THREE.Points(ringGeo, ringMat);
         ringPts.rotation.x = 0.42;
         ringPts.rotation.z = -0.28;
@@ -804,7 +834,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       });
     });
 
-    // Small Moon orbiting the Ocean planet
+    // Moon orbiting the Ocean planet
     const moonMat = createPlanetShaderMaterial('moon', sunPos);
     planetMaterials.push(moonMat);
     const moonMesh = new THREE.Mesh(planetSphereGeo, moonMat);
@@ -813,7 +843,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       (oceanPlanetGroup as THREE.Group).add(moonMesh);
     }
 
-    // Tumbling Asteroid Belt (InstancedMesh) around the Desert planet
+    // Asteroid belt around the Desert planet
     const asteroidCount = isMobile ? 65 : 160;
     const asteroidGeo = new THREE.DodecahedronGeometry(0.18, 0);
     const asteroidMat = new THREE.MeshStandardMaterial({
@@ -822,6 +852,8 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       metalness: 0.12,
     });
     const asteroidBelt = new THREE.InstancedMesh(asteroidGeo, asteroidMat, asteroidCount);
+    asteroidBelt.frustumCulled = false;
+    asteroidBelt.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     const asteroidData: Array<{
       radius: number;
       angle: number;
@@ -847,7 +879,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     }
 
     // =========================================================================
-    // 5. ANIMATED HERO SPACESHIP + BACKGROUND SHIPS
+    // 5. HERO SPACESHIP + BACKGROUND SHIPS
     // =========================================================================
     const shipCurve = new THREE.CatmullRomCurve3(
       [
@@ -885,7 +917,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     });
     const thrusterMat = new THREE.MeshBasicMaterial({ color: 0xe0f2fe });
 
-    // Fuselage pointing along +Z
     const fuselage = new THREE.Mesh(new THREE.ConeGeometry(0.42, 2.2, 12), hullMat);
     fuselage.rotation.x = Math.PI / 2;
     heroShipGroup.add(fuselage);
@@ -921,7 +952,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     rightFlame.position.set(0.55, -0.04, -1.32);
     heroShipGroup.add(leftFlame, rightFlame);
 
-    // Blinking wingtip navigation lights
     const portLightMat = new THREE.MeshBasicMaterial({ color: 0xf43f5e });
     const starboardLightMat = new THREE.MeshBasicMaterial({ color: 0x34d399 });
     const navGeo = new THREE.SphereGeometry(0.075, 8, 8);
@@ -931,7 +961,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     starboardNav.position.set(1.14, -0.02, -0.45);
     heroShipGroup.add(portNav, starboardNav);
 
-    // Generous hitbox for tapping the spaceship
     const shipHitMesh = new THREE.Mesh(
       new THREE.SphereGeometry(1.9, 10, 10),
       new THREE.MeshBasicMaterial({ visible: false }),
@@ -939,7 +968,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     shipHitMesh.userData.isShip = true;
     heroShipGroup.add(shipHitMesh);
 
-    // Dynamic glowing blue-white engine particle trail
     const trailCount = isMobile ? 36 : 75;
     const trailPositions = new Float32Array(trailCount * 3);
     const trailHistory: THREE.Vector3[] = [];
@@ -958,9 +986,9 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       blending: THREE.AdditiveBlending,
     });
     const shipTrailPoints = new THREE.Points(shipTrailGeo, shipTrailMat);
+    shipTrailPoints.frustumCulled = false;
     scene.add(shipTrailPoints);
 
-    // 3 Tiny background ships / satellites cruising slowly far away
     const bgShips: Array<{
       group: THREE.Group;
       radius: number;
@@ -968,22 +996,22 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       speed: number;
       phase: number;
     }> = [];
+    const bgShipGeo = new THREE.BoxGeometry(0.45, 0.16, 0.9);
+    const bgShipBodyMat = new THREE.MeshBasicMaterial({ color: 0xcbd5e1 });
+    const bgShipBeaconMats: THREE.SpriteMaterial[] = [];
     for (let i = 0; i < 3; i++) {
       const g = new THREE.Group();
-      const body = new THREE.Mesh(
-        new THREE.BoxGeometry(0.45, 0.16, 0.9),
-        new THREE.MeshBasicMaterial({ color: 0xcbd5e1 }),
-      );
-      const beacon = new THREE.Sprite(
-        new THREE.SpriteMaterial({
-          map: softGlowTex,
-          color: i === 0 ? 0x38bdf8 : i === 1 ? 0xfbbf24 : 0xf472b6,
-          transparent: true,
-          opacity: 0.85,
-          depthWrite: false,
-          blending: THREE.AdditiveBlending,
-        }),
-      );
+      const body = new THREE.Mesh(bgShipGeo, bgShipBodyMat);
+      const beaconMat = new THREE.SpriteMaterial({
+        map: softGlowTex,
+        color: i === 0 ? 0x38bdf8 : i === 1 ? 0xfbbf24 : 0xf472b6,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      bgShipBeaconMats.push(beaconMat);
+      const beacon = new THREE.Sprite(beaconMat);
       beacon.scale.setScalar(1.3);
       g.add(body, beacon);
       scene.add(g);
@@ -1002,22 +1030,19 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     const fxGroup = new THREE.Group();
     scene.add(fxGroup);
 
-    // Slow Comet with curved tail
     const cometGroup = new THREE.Group();
-    const cometHead = new THREE.Mesh(
-      new THREE.SphereGeometry(0.55, 16, 16),
-      new THREE.MeshBasicMaterial({ color: 0xe0f2fe }),
-    );
-    const cometComa = new THREE.Sprite(
-      new THREE.SpriteMaterial({
-        map: softGlowTex,
-        color: 0x7dd3fc,
-        transparent: true,
-        opacity: 0.85,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      }),
-    );
+    const cometHeadGeo = new THREE.SphereGeometry(0.55, 16, 16);
+    const cometHeadMat = new THREE.MeshBasicMaterial({ color: 0xe0f2fe });
+    const cometHead = new THREE.Mesh(cometHeadGeo, cometHeadMat);
+    const cometComaMat = new THREE.SpriteMaterial({
+      map: softGlowTex,
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const cometComa = new THREE.Sprite(cometComaMat);
     cometComa.scale.setScalar(4.4);
     cometGroup.add(cometHead, cometComa);
 
@@ -1031,18 +1056,16 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     }
     const cometTailGeo = new THREE.BufferGeometry();
     cometTailGeo.setAttribute('position', new THREE.BufferAttribute(cometTailPos, 3));
-    const cometTailPts = new THREE.Points(
-      cometTailGeo,
-      new THREE.PointsMaterial({
-        size: 0.85,
-        map: softGlowTex,
-        color: 0x93c5fd,
-        transparent: true,
-        opacity: 0.65,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      }),
-    );
+    const cometTailMat = new THREE.PointsMaterial({
+      size: 0.85,
+      map: softGlowTex,
+      color: 0x93c5fd,
+      transparent: true,
+      opacity: 0.65,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const cometTailPts = new THREE.Points(cometTailGeo, cometTailMat);
     cometGroup.add(cometTailPts);
     scene.add(cometGroup);
 
@@ -1145,6 +1168,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         opacity: 0.95,
       });
       const line = new THREE.Line(geo, mat);
+      line.frustumCulled = false;
       fxGroup.add(line);
       shootingStars.push({ line, pos: start, vel, age: 0, life: 1.15 });
     };
@@ -1176,6 +1200,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         blending: THREE.AdditiveBlending,
       });
       const points = new THREE.Points(geo, mat);
+      points.frustumCulled = false;
       fxGroup.add(points);
       activeBursts.push({ points, velocities: vel, age: 0, life: 1.2 });
     };
@@ -1200,6 +1225,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         opacity: 0.95,
       });
       const line = new THREE.Line(geo, mat);
+      line.frustumCulled = false;
 
       const head = new THREE.Sprite(
         new THREE.SpriteMaterial({
@@ -1228,7 +1254,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       });
     };
 
-    // Rare Events every 30-55s (Supernova Flash, Aurora Ripple, Wormhole Swirl)
     const activeRareEvents: Array<{
       kind: 'supernova' | 'aurora' | 'wormhole';
       group: THREE.Group;
@@ -1332,12 +1357,15 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     const constellationGroup = new THREE.Group();
     galaxyGroup.add(constellationGroup, entriesGroup);
 
-    // Cinematic intro spline: sweep past planet and ship toward galaxy overview
     const introCurve = new THREE.CatmullRomCurve3([
       new THREE.Vector3(-48, 50, 136),
       new THREE.Vector3(24, 32, 92),
       new THREE.Vector3(0, 25, 58),
     ]);
+
+    // Dedicated textures for diary entries (kept alive until unmount)
+    const entryGlowTex = createSoftGlowTexture('#FFFFFF', '#FFFFFF');
+    const entrySparkleTex = createSparkleTexture();
 
     sceneRef.current = {
       renderer,
@@ -1357,6 +1385,8 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       shipBoostUntil: 0,
       lastUserInteract: 0,
       maxAnisotropy: renderer.capabilities.getMaxAnisotropy(),
+      glowTex: entryGlowTex,
+      sparkleTex: entrySparkleTex,
       spawnLaunchTrail,
     };
 
@@ -1364,7 +1394,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       renderer.compile(scene, camera);
     }
 
-    // Raycasting (entries + spaceship!)
+    // Raycasting (entries + spaceship)
     const raycaster = new THREE.Raycaster();
     let downPos = { x: 0, y: 0 };
     let lastHover = 0;
@@ -1397,7 +1427,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         if (page) {
           sceneRef.current.introActive = false;
           sceneRef.current.followShipUntil = 0;
-          const local = mapEntryToGalaxy3D(page.x, page.y, page.seed);
+          const local = mapEntryToGalaxy3D(page.x, page.y, pageSeed(page));
           _worldPos.set(local.x, local.y, local.z);
           sceneRef.current.galaxyGroup.localToWorld(_worldPos);
           _lookGoal.copy(_worldPos);
@@ -1431,11 +1461,14 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     renderer.domElement.addEventListener('pointerup', handlePointerUp);
     renderer.domElement.addEventListener('pointermove', handlePointerMove);
 
+    let lost = false;
     const handleContextLost = (e: Event) => {
       e.preventDefault();
+      lost = true;
       setContextLost(true);
     };
     const handleContextRestored = () => {
+      lost = false;
       setContextLost(false);
     };
     renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
@@ -1452,7 +1485,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     };
     window.addEventListener('resize', handleResize);
 
-    // Pause heavy effects when browser tab is hidden
     let paused = document.hidden;
     let frameId = 0;
     let disposed = false;
@@ -1501,13 +1533,23 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         return;
       }
 
+      // Don't render while the GL context is gone; just keep polling
+      if (lost) {
+        if (!isSoftwareGl) {
+          frameId = requestAnimationFrame(tick);
+        } else {
+          frameId = window.setTimeout(tick, 250);
+        }
+        return;
+      }
+
       const delta = Math.min(clock.getDelta(), 0.08);
       simTime += delta;
       const nowSec = performance.now() / 1000;
       const s = sceneRef.current;
 
       if (s) {
-        // 1. Update galactic differential rotation, breathing core, and bloom
+        // 1. Galactic rotation, breathing core, bloom
         galShaderMat.uniforms.uTime.value = simTime;
         laneMat.uniforms.uTime.value = simTime;
         bgShaderMat.uniforms.uTime.value = simTime;
@@ -1528,7 +1570,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
           bloomPass.strength = 0.32 + Math.sin(simTime * 1.15) * 0.04;
         }
 
-        // 2. Swirling color-shifting volumetric nebulae behind galaxy
+        // 2. Nebulae
         for (let i = 0; i < nebulaSprites.length; i++) {
           const n = nebulaSprites[i];
           n.sprite.material.rotation += delta * n.speed;
@@ -1539,8 +1581,8 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
           n.sprite.material.opacity = n.baseOp * (0.78 + 0.22 * Math.sin(simTime * 0.25 + n.phase));
         }
 
-        // 3. Update Hero Spaceship along looping CatmullRom path
-        const cycleBoost = (simTime % 19) > 15.5 && (simTime % 19) < 17.8;
+        // 3. Hero spaceship
+        const cycleBoost = simTime % 19 > 15.5 && simTime % 19 < 17.8;
         const isBoosting = cycleBoost || nowSec < s.shipBoostUntil;
         const shipSpeed = isBoosting ? 0.062 : 0.028;
         shipU = (shipU + delta * shipSpeed) % 1;
@@ -1549,10 +1591,10 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         shipCurve.getTangentAt(shipU, _shipTangent);
         _shipDummy.position.copy(heroShipGroup.position);
         _shipDummy.up.copy(_shipUp);
-        _shipDummy.lookAt(heroShipGroup.position.clone().add(_shipTangent));
+        _lookTmp.copy(heroShipGroup.position).add(_shipTangent);
+        _shipDummy.lookAt(_lookTmp);
         heroShipGroup.quaternion.copy(_shipDummy.quaternion);
 
-        // Occasional barrel roll every 14s
         const rollPhase = simTime % 14;
         if (rollPhase > 9.0 && rollPhase < 11.2) {
           const rollT = (rollPhase - 9.0) / 2.2;
@@ -1560,17 +1602,17 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
           heroShipGroup.rotateZ(smoothRoll * Math.PI * 2);
         }
 
-        // Blinking navigation lights & boosting engine flames
         const blink = Math.sin(simTime * 7.5) > 0.2 ? 1 : 0.15;
         portLightMat.color.setRGB(0.96 * blink, 0.25 * blink, 0.37 * blink);
         starboardLightMat.color.setRGB(0.2 * blink, 0.83 * blink, 0.6 * blink);
-        const flameStretch = isBoosting ? 2.4 + Math.sin(simTime * 35) * 0.3 : 1 + Math.sin(simTime * 22) * 0.15;
+        const flameStretch = isBoosting
+          ? 2.4 + Math.sin(simTime * 35) * 0.3
+          : 1 + Math.sin(simTime * 22) * 0.15;
         leftFlame.scale.set(1, 1, flameStretch);
         rightFlame.scale.set(1, 1, flameStretch);
         shipPointLight.position.copy(heroShipGroup.position);
         shipPointLight.intensity = isBoosting ? 4.2 : 2.2;
 
-        // Shift particle trail history behind ship
         for (let i = trailCount - 1; i > 0; i--) {
           trailHistory[i].copy(trailHistory[i - 1]);
         }
@@ -1585,15 +1627,14 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         if (isBoosting) {
           shipRingTimer -= delta;
           if (shipRingTimer <= 0) {
-            const ringPos = heroShipGroup.position.clone().addScaledVector(_shipTangent, -1.4);
-            spawnShockwave(ringPos, '#38bdf8', 0.38, 2.7, 0.65, 0.42, heroShipGroup.quaternion);
+            _ringPos.copy(heroShipGroup.position).addScaledVector(_shipTangent, -1.4);
+            spawnShockwave(_ringPos, '#38bdf8', 0.38, 2.7, 0.65, 0.42, heroShipGroup.quaternion);
             shipRingTimer = 0.34;
           }
         } else {
           shipRingTimer = 0.1;
         }
 
-        // Background distant ships
         for (let i = 0; i < bgShips.length; i++) {
           const bs = bgShips[i];
           const ang = simTime * bs.speed + bs.phase;
@@ -1605,7 +1646,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
           bs.group.rotation.y = -ang;
         }
 
-        // 4. Orbiting Procedural Planets + Moon + Asteroid Belt
+        // 4. Planets, moon, asteroids
         for (let i = 0; i < orbitingPlanets.length; i++) {
           const p = orbitingPlanets[i];
           const ang = p.orbitPhase + simTime * p.orbitSpeed;
@@ -1624,7 +1665,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         sunCoronaA.scale.setScalar(18 + Math.sin(simTime * 1.8) * 1.4);
         sunCoronaB.material.rotation += delta * 0.08;
 
-        // Moon orbiting Ocean planet
         moonMat.uniforms.uTime.value = simTime;
         moonMat.uniforms.uShipLightPos.value.copy(heroShipGroup.position);
         moonMesh.position.set(
@@ -1634,7 +1674,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         );
         moonMesh.rotation.y += delta * 0.35;
 
-        // Asteroid Belt tumbling around Desert planet
         for (let i = 0; i < asteroidCount; i++) {
           const ad = asteroidData[i];
           const ang = ad.angle + simTime * ad.speed;
@@ -1647,7 +1686,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         }
         asteroidBelt.instanceMatrix.needsUpdate = true;
 
-        // 5. Slow Comet cruising deep sky
+        // 5. Comet
         const cometAng = simTime * 0.04 + 0.9;
         cometGroup.position.set(
           Math.cos(cometAng) * 96,
@@ -1656,7 +1695,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         );
         cometGroup.rotation.y = -cometAng + Math.PI / 2;
 
-        // 6. Shooting stars every few seconds
+        // 6. Shooting stars
         shootingTimer -= delta;
         if (shootingTimer <= 0) {
           spawnShootingStar();
@@ -1687,7 +1726,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
           }
         }
 
-        // 7. Rare Celestial Events (Supernova / Aurora / Wormhole)
+        // 7. Rare events
         rareEventTimer -= delta;
         if (rareEventTimer <= 0) {
           spawnRareEvent(rareEventIdx++);
@@ -1713,7 +1752,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
             });
           } else {
             const env = Math.sin(p * Math.PI);
-            ev.group.scale.setScalar(env);
+            ev.group.scale.setScalar(Math.max(0.0001, env));
             ev.group.rotation.z += delta * 1.8;
           }
           if (ev.age >= ev.life) {
@@ -1730,7 +1769,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
           }
         }
 
-        // 8. Launch trails + star-birth shockwaves + particle bursts
+        // 8. Launch trails, shockwaves, bursts
         for (let i = activeTrails.length - 1; i >= 0; i--) {
           const tr = activeTrails[i];
           tr.age += delta;
@@ -1811,7 +1850,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
           }
         }
 
-        // 9. Camera Choreography: Intro sweep -> Ship Follow -> Entry Focus -> Idle Drift
+        // 9. Camera choreography
         if (s.introActive) {
           const introP = Math.min(1, simTime / 4.2);
           const eased = 1 - Math.pow(1 - introP, 3);
@@ -1822,11 +1861,10 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
             s.introActive = false;
           }
         } else if (nowSec < s.followShipUntil) {
-          const followCam = heroShipGroup.position
-            .clone()
-            .addScaledVector(_shipTangent, -7.5)
-            .add(new THREE.Vector3(2.4, 2.2, 0));
-          camera.position.lerp(followCam, Math.min(1, delta * 4.5));
+          _followCam.copy(heroShipGroup.position).addScaledVector(_shipTangent, -7.5);
+          _followCam.x += 2.4;
+          _followCam.y += 2.2;
+          camera.position.lerp(_followCam, Math.min(1, delta * 4.5));
           controls.target.lerp(heroShipGroup.position, Math.min(1, delta * 5.5));
           if (nowSec + delta >= s.followShipUntil) {
             _camGoal.set(0, 25, 58);
@@ -1848,18 +1886,23 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
             s.cameraAnimating = false;
           }
         } else if (interactiveRef.current && nowSec - s.lastUserInteract > 3.5) {
-          // Gentle idle drift when user is not touching
-          const offset = camera.position.clone().sub(controls.target);
-          offset.applyAxisAngle(_shipUp, delta * 0.028);
-          camera.position.copy(controls.target).add(offset);
+          _idleOffset.copy(camera.position).sub(controls.target);
+          _idleOffset.applyAxisAngle(_shipUp, delta * 0.028);
+          camera.position.copy(controls.target).add(_idleOffset);
         }
 
-        // 10. Per-entry celestial animation
+        // 10. Per-entry animation
         for (let i = 0; i < s.animatedEntries.length; i++) {
           const item = s.animatedEntries[i];
-          const t = simTime + (item.page.seed % 10);
-          const birthProgress =
-            item.page.born > 0 ? Math.min(1, (performance.now() - item.page.born) / 900) : 1;
+          const t = simTime + (pageSeed(item.page) % 10);
+
+          // `born` may come from performance.now() or Date.now(); handle both and clamp
+          const bornMs = item.page.born > 0 ? item.page.born : 0;
+          let birthProgress = 1;
+          if (bornMs > 0) {
+            const nowMs = bornMs > 1e12 ? Date.now() : performance.now();
+            birthProgress = THREE.MathUtils.clamp((nowMs - bornMs) / 900, 0, 1);
+          }
           const birthEase = 1 - Math.pow(1 - birthProgress, 3);
 
           let pulse = 1;
@@ -1870,7 +1913,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
           } else {
             pulse = 1 + Math.sin(t * 1.9) * 0.06;
           }
-          item.group.scale.setScalar(item.baseScale * pulse * birthEase);
+          item.group.scale.setScalar(Math.max(0.0001, item.baseScale * pulse * birthEase));
 
           if (item.page.kind === 'galaxy' || item.page.kind === 'blackhole') {
             item.group.rotation.y += delta * 0.55;
@@ -1917,6 +1960,8 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
     }
     tick();
 
+    const photoCache = photoTexCache.current;
+
     return () => {
       disposed = true;
       cancelAnimationFrame(frameId);
@@ -1929,6 +1974,14 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
       controls.dispose();
+
+      disposeGroup(entriesGroup);
+      disposeGroup(constellationGroup);
+      photoCache.forEach((e) => e.tex.dispose());
+      photoCache.clear();
+      entryGlowTex.dispose();
+      entrySparkleTex.dispose();
+
       galGeo.dispose();
       galShaderMat.dispose();
       laneGeo.dispose();
@@ -1941,11 +1994,33 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       dustMat.dispose();
       planetSphereGeo.dispose();
       planetMaterials.forEach((m) => m.dispose());
+      ringGeos.forEach((g) => g.dispose());
+      ringMats.forEach((m) => m.dispose());
       asteroidGeo.dispose();
       asteroidMat.dispose();
       shipTrailGeo.dispose();
       shipTrailMat.dispose();
       cometTailGeo.dispose();
+      cometTailMat.dispose();
+      cometHeadGeo.dispose();
+      cometHeadMat.dispose();
+      cometComaMat.dispose();
+      bgShipGeo.dispose();
+      bgShipBodyMat.dispose();
+      bgShipBeaconMats.forEach((m) => m.dispose());
+      hullMat.dispose();
+      wingMat.dispose();
+      cockpitMat.dispose();
+      thrusterMat.dispose();
+      portLightMat.dispose();
+      starboardLightMat.dispose();
+      wingGeo.dispose();
+      finGeo.dispose();
+      nacelleGeo.dispose();
+      flameGeo.dispose();
+      navGeo.dispose();
+      sunCoronaA.material.dispose();
+      sunCoronaB.material.dispose();
       softGlowTex.dispose();
       diskGlowTex.dispose();
       sparkleTex.dispose();
@@ -1968,11 +2043,22 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         st.line.geometry.dispose();
         (st.line.material as THREE.Material).dispose();
       });
+
+      envRT.dispose();
+      scene.environment = null;
+      bloomPass?.dispose();
       composer?.dispose();
       renderer.dispose();
+      renderer.forceContextLoss();
+      renderer.domElement.remove();
       sceneRef.current = null;
     };
   }, []);
+
+  // Keep orbit controls in sync with `interactive` (disabled while modals are open)
+  useEffect(() => {
+    if (sceneRef.current) sceneRef.current.controls.enabled = interactive;
+  }, [interactive]);
 
   // Sync saved entries into the 3D galaxy whenever pages or currentUserId updates
   useEffect(() => {
@@ -1980,40 +2066,26 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
       const s = sceneRef.current;
       if (!s) return;
 
-      const disposeGroup = (grp: THREE.Group) => {
-        while (grp.children.length > 0) {
-          const child = grp.children[0];
-          grp.remove(child);
-          child.traverse((obj) => {
-            const mesh = obj as THREE.Mesh;
-            if (mesh.geometry) mesh.geometry.dispose();
-            const mat = mesh.material;
-            if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-            else if (mat) mat.dispose();
-          });
-        }
-      };
-
       disposeGroup(s.entriesGroup);
       disposeGroup(s.constellationGroup);
       s.clickables = [];
       s.animatedEntries = [];
 
-      const glowTex = createSoftGlowTexture('#FFFFFF', '#FFFFFF');
-      const sparkleTex = createSparkleTexture();
+      const glowTex = s.glowTex;
+      const sparkleTex = s.sparkleTex;
       const texLoader = new THREE.TextureLoader();
+      const cache = photoTexCache.current;
 
       const tagGroups = new Map<string, Array<{ x: number; y: number; z: number }>>();
 
       pages.forEach((page) => {
-        const seed = page.seed || hashString(page.id);
+        const seed = pageSeed(page);
         const pos = mapEntryToGalaxy3D(page.x, page.y, seed);
         const group = new THREE.Group();
         group.position.set(pos.x, pos.y, pos.z);
 
         const col = new THREE.Color(page.color || '#ffd98a');
         const isLong = (page.text || '').trim().length >= 120;
-        // Boosted scale slightly so saved diary entries shine clearly above background stars
         const baseScale = page.photoDataUrl ? 1.48 : isLong ? 1.4 : 1.05;
         const sparks: THREE.Mesh[] = [];
         const nebulaSprites: THREE.Sprite[] = [];
@@ -2028,12 +2100,16 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
             emissiveIntensity: page.photoDataUrl ? 0.22 : 0.42,
           });
           if (page.photoDataUrl) {
-            texLoader.load(page.photoDataUrl, (loaded) => {
-              loaded.colorSpace = THREE.SRGBColorSpace;
-              loaded.anisotropy = s.maxAnisotropy;
-              planetMat.map = loaded;
-              planetMat.needsUpdate = true;
-            });
+            let entry = cache.get(page.id);
+            if (!entry || entry.url !== page.photoDataUrl) {
+              entry?.tex.dispose();
+              const tex = texLoader.load(page.photoDataUrl);
+              tex.colorSpace = THREE.SRGBColorSpace;
+              tex.anisotropy = s.maxAnisotropy;
+              entry = { url: page.photoDataUrl, tex };
+              cache.set(page.id, entry);
+            }
+            planetMat.map = entry.tex;
           }
           group.add(new THREE.Mesh(sphereGeo, planetMat));
 
@@ -2193,7 +2269,6 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
           halo.scale.set(2.4, 2.4, 1);
           group.add(halo);
         } else {
-          // Entry star with stronger glow so it's unmistakable & easy to tap
           const starCore = new THREE.Mesh(
             new THREE.OctahedronGeometry(isLong ? 0.48 : 0.34, 1),
             new THREE.MeshStandardMaterial({
@@ -2249,7 +2324,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
           group.add(ownRing);
         }
 
-        // Generous invisible hitbox for effortless tapping on mobile & desktop
+        // Generous invisible hitbox
         const hitMesh = new THREE.Mesh(
           new THREE.SphereGeometry(1.6, 10, 10),
           new THREE.MeshBasicMaterial({ visible: false }),
@@ -2275,7 +2350,7 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         });
       });
 
-      // Thin glowing constellation lines linking entries with matching tags
+      // Constellation lines linking entries with matching tags
       const lineCoords: number[] = [];
       tagGroups.forEach((pts) => {
         if (pts.length < 2) return;
@@ -2301,28 +2376,32 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         s.constellationGroup.add(new THREE.LineSegments(lineGeo, lineMat));
       }
 
-      glowTex.dispose();
-      sparkleTex.dispose();
+      // Drop cached photo textures for pages that no longer exist
+      const live = new Set(pages.map((p) => p.id));
+      cache.forEach((entry, id) => {
+        if (!live.has(id)) {
+          entry.tex.dispose();
+          cache.delete(id);
+        }
+      });
     };
 
     rebuildEntriesRef.current = rebuild;
     rebuild();
   }, [pages, currentUserId]);
 
-  if (contextLost) {
-    return (
-      <div className="fixed inset-0 z-0 flex items-center justify-center bg-[#02030a] text-[#f3ead8]/80 text-sm">
-        restoring galaxy...
-      </div>
-    );
-  }
-
   return (
-    <div
-      ref={mountRef}
-      aria-label="3D Rant Galaxy sky"
-      className="fixed inset-0 z-0 w-full h-full touch-none"
-    />
+    <>
+      <div
+        ref={mountRef}
+        aria-label="3D Rant Galaxy sky"
+        className="fixed inset-0 z-0 w-full h-full touch-none"
+      />
+      {contextLost && (
+        <div className="fixed inset-0 z-[1] flex items-center justify-center bg-[#02030a]/90 text-[#f3ead8]/80 text-sm pointer-events-none">
+          restoring galaxy...
+        </div>
+      )}
+    </>
   );
 });
-
