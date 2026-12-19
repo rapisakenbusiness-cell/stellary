@@ -62,6 +62,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
       return (
         (p.title || '').toLowerCase().includes(q) ||
         p.text.toLowerCase().includes(q) ||
+        (p.authorName || '').toLowerCase().includes(q) ||
         tags.includes(q)
       );
     });
@@ -112,7 +113,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="word, #tag, or feeling"
+              placeholder="word, #tag, name, or feeling"
               className="w-full bg-transparent border-0 p-0 font-typewriter text-sm text-[#1f2233] placeholder:text-[#1f2233]/40 focus:outline-none"
             />
           </div>
@@ -174,7 +175,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
           <div className="mt-4 overflow-y-auto space-y-2.5 pr-1 max-h-[42vh]">
             {pages.length === 0 ? (
               <p className="font-typewriter text-xs text-[#1f2233]/55 py-4">
-                nothing up here yet. your first rant will be the first star.
+                nothing up here yet. be the first star.
               </p>
             ) : matches.length === 0 ? (
               <p className="font-typewriter text-xs text-[#1f2233]/55 py-4">
@@ -204,6 +205,11 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                   <p className="font-diary text-lg leading-snug text-[#1f2233]/80 line-clamp-1 mt-0.5">
                     {entry.text || 'taped photo'}
                   </p>
+                  {entry.authorName && (
+                    <span className="block font-typewriter text-[10px] text-[#1f2233]/50 mt-0.5">
+                      - from {entry.authorName}
+                    </span>
+                  )}
                 </button>
               ))
             )}
