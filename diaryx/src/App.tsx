@@ -23,7 +23,6 @@ import {
   type SkyKind,
   type SkyPage,
   type UserProfile,
-  hashString,
   placeNewSkyPage,
 } from './types/galaxy';
 
@@ -45,34 +44,13 @@ function mergeSkyPages(ownLocal: SkyPage[], publicRemote: SkyPage[]): SkyPage[] 
   );
 }
 
-// Cheap signature so the 30s poll doesn't rebuild the whole 3D sky when nothing changed
-function pagesSignature(list: SkyPage[]): string {
-  return list
-    .map((p) =>
-      [
-        p.id,
-        p.x,
-        p.y,
-        p.seed,
-        p.color,
-        p.kind,
-        p.mood,
-        p.text,
-        (p.tags ?? []).join(','),
-        p.photoDataUrl ? p.photoDataUrl.length : 0,
-        p.isOwner ? 1 : 0,
-      ].join('|'),
-    )
-    .join('\n');
-}
-
 export default function App() {
-  // Read the saved profile once, not on every render
-  const [profile, setProfile] = useState<UserProfile | null>(() => loadUserProfile());
-  const [ownEntries, setOwnEntries] = useState<SkyPage[]>(() => {
-    const saved = loadUserProfile();
-    return saved ? loadProfileEntries(saved.email) : [];
-  });
+  const initialProfile = loadUserProfile();
+
+  const [profile, setProfile] = useState<UserProfile | null>(initialProfile);
+  const [ownEntries, setOwnEntries] = useState<SkyPage[]>(() =>
+    initialProfile ? loadProfileEntries(initialProfile.email) : [],
+  );
   const [remotePages, setRemotePages] = useState<SkyPage[]>([]);
   const [fontsReady, setFontsReady] = useState(false);
 
@@ -81,8 +59,11 @@ export default function App() {
   const [selectedPage, setSelectedPage] = useState<SkyPage | null>(null);
 
   const skyRef = useRef<SkyCanvasHandle | null>(null);
-  // Ids deleted this session, so a slow poll can't bring them back
+  const uploadedIdsRef = useRef<Set<string>>(new Set());
   const deletedIdsRef = useRef<Set<string>>(new Set());
+  const ownEntriesRef = useRef<SkyPage[]>(ownEntries);
+  ownEntriesRef.current = ownEntries;
+
   const profileEmail = profile ? profile.email.trim().toLowerCase() : null;
 
   const pages = useMemo(
@@ -128,10 +109,25 @@ export default function App() {
     const refreshPublicSky = () => {
       void fetchPublicEntriesFromDb(profileEmail).then((remote) => {
         if (!active || !remote) return;
-        const deleted = deletedIdsRef.current;
-        const next = deleted.size > 0 ? remote.filter((p) => !deleted.has(p.id)) : remote;
-        // Keep the same array if nothing changed -> no 3D rebuild
-        setRemotePages((prev) => (pagesSignature(prev) === pagesSignature(next) ? prev : next));
+        const filteredRemote = remote.filter((r) => !deletedIdsRef.current.has(r.id));
+        setRemotePages(filteredRemote);
+
+        // Automatically publish any older localStorage stars that aren't in Supabase yet
+        if (profile) {
+          const remoteIds = new Set(filteredRemote.map((r) => r.id));
+          const missing = ownEntriesRef.current.filter(
+            (item) =>
+              !remoteIds.has(item.id) &&
+              !deletedIdsRef.current.has(item.id) &&
+              !uploadedIdsRef.current.has(item.id),
+          );
+          if (missing.length > 0) {
+            missing.forEach((item) => {
+              uploadedIdsRef.current.add(item.id);
+              void saveEntryToDb(profile, item);
+            });
+          }
+        }
       });
     };
 
@@ -151,7 +147,7 @@ export default function App() {
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [profileEmail]);
+  }, [profile, profileEmail]);
 
   const handleEnterWelcome = ({
     username,
@@ -201,16 +197,12 @@ export default function App() {
       ),
       isOwner: true,
     };
+    uploadedIdsRef.current.add(created.id);
     setOwnEntries((prev) => [created, ...prev]);
     setRemotePages((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
     void saveEntryToDb(profile, created);
     skyRef.current?.launchToPage(created);
-    // Same seed fallback the 3D canvas uses, so the screen position matches
-    const scr = skyRef.current?.toScreen(
-      created.x,
-      created.y,
-      created.seed || hashString(created.id),
-    );
+    const scr = skyRef.current?.toScreen(created.x, created.y, created.seed);
     return {
       screenX: scr?.x ?? window.innerWidth / 2,
       screenY: scr?.y ?? window.innerHeight / 2,
@@ -229,7 +221,6 @@ export default function App() {
     const nextOwn = deleteProfileEntry(profile.email, page.id, ownEntries);
     setOwnEntries(nextOwn);
     setRemotePages((prev) => prev.filter((p) => p.id !== page.id));
-    setSelectedPage((cur) => (cur && cur.id === page.id ? null : cur));
     void deleteEntryFromDb(profile.email, page.id);
   };
 
@@ -256,7 +247,7 @@ export default function App() {
         }}
       />
 
-      {/* Minimal Galaxy HUD: greeting, star counter, search icon, and "+" button */}
+      {/* Minimal Galaxy HUD: greeting, clickable star counter, search icon, and "+" button */}
       {fontsReady && profile && (
         <>
           <header className="fixed top-[calc(16px+env(safe-area-inset-top,0px))] inset-x-4 sm:inset-x-6 z-10 flex items-start justify-between gap-4 pointer-events-none">
@@ -264,9 +255,13 @@ export default function App() {
               <div className="font-serif-title text-xl sm:text-2xl font-medium text-[#f3ead8] leading-tight drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)] truncate">
                 hey, {profile.username}
               </div>
-              <div className="font-typewriter text-xs text-[#f3ead8]/70 mt-1 drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)] max-w-[260px] sm:max-w-none leading-snug">
+              <button
+                type="button"
+                onClick={() => setSearchOpen(true)}
+                className="pointer-events-auto text-left font-typewriter text-xs text-[#f3ead8]/75 hover:text-[#f3ead8] mt-1 drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)] max-w-[260px] sm:max-w-none leading-snug bg-transparent border-0 p-0 cursor-pointer underline-offset-4 hover:underline"
+              >
                 {starCounterText}
-              </div>
+              </button>
             </div>
 
             <button
