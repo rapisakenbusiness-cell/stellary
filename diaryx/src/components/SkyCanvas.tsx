@@ -2231,7 +2231,11 @@ export const SkyCanvas = forwardRef<SkyCanvasHandle, SkyCanvasProps>(function Sk
         }
 
         // Subtle owner orbit ring
-        if (currentUserId && page.userId === currentUserId) {
+        const isOwnEntry =
+          typeof page.isOwner === 'boolean'
+            ? page.isOwner
+            : Boolean(currentUserId && page.userId === currentUserId);
+        if (isOwnEntry) {
           const ownRing = new THREE.Mesh(
             new THREE.RingGeometry(1.25, 1.33, 32),
             new THREE.MeshBasicMaterial({
