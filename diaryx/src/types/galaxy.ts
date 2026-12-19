@@ -71,6 +71,7 @@ export interface SkyPage {
   createdAt: string;
   seed: number;
   born: number;
+  isOwner?: boolean;
   img?: HTMLImageElement | null;
 }
 
