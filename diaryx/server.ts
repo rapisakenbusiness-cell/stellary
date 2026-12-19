@@ -1,4 +1,5 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
@@ -61,6 +62,14 @@ function normalizeUsername(raw: unknown): string | null {
   const clean = raw.trim().slice(0, 40);
   if (!clean) return null;
   return clean;
+}
+
+function hashOwnerId(email: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(email.trim().toLowerCase())
+    .digest('hex')
+    .slice(0, 16);
 }
 
 let warnedSchemaMismatch = false;
@@ -139,11 +148,7 @@ app.post('/api/profile', async (req, res) => {
 });
 
 app.get('/api/entries', async (req, res) => {
-  const email = normalizeEmail(req.query.email);
-  if (!email) {
-    res.status(400).json({ ok: false, error: 'Invalid email' });
-    return;
-  }
+  const viewerEmail = normalizeEmail(req.query.email);
 
   const supabase = getSupabaseClient();
   if (!supabase) {
@@ -157,9 +162,8 @@ app.get('/api/entries', async (req, res) => {
       .select(
         'id, profile_email, title, kind, mood, color, text, tags, author_name, x, y, photo_data_url, seed, created_at',
       )
-      .eq('profile_email', email)
       .order('created_at', { ascending: false })
-      .limit(200);
+      .limit(500);
 
     if (error) {
       if (isSchemaMismatchError(error)) {
@@ -177,26 +181,34 @@ app.get('/api/entries', async (req, res) => {
       return;
     }
 
-    const entries = (data ?? []).map((row) => ({
-      id: String(row.id),
-      userId: String(row.profile_email || email),
-      title: typeof row.title === 'string' ? row.title : '',
-      kind: VALID_KINDS.has(row.kind) ? row.kind : 'star',
-      mood: VALID_MOODS.has(row.mood) ? row.mood : 'calm',
-      color: typeof row.color === 'string' ? row.color : '#ffd98a',
-      text: typeof row.text === 'string' ? row.text : '',
-      tags: Array.isArray(row.tags) ? row.tags : [],
-      authorName: typeof row.author_name === 'string' ? row.author_name : '',
-      x: Number(row.x ?? 0),
-      y: Number(row.y ?? 0),
-      photoDataUrl:
-        typeof row.photo_data_url === 'string' ? row.photo_data_url : null,
-      seed: Number(row.seed ?? 0),
-      createdAt:
-        typeof row.created_at === 'string'
-          ? row.created_at
-          : new Date().toISOString(),
-    }));
+    const entries = (data ?? []).map((row) => {
+      const rowEmail =
+        typeof row.profile_email === 'string'
+          ? row.profile_email.trim().toLowerCase()
+          : '';
+      const isOwner = Boolean(viewerEmail && rowEmail && rowEmail === viewerEmail);
+      return {
+        id: String(row.id),
+        userId: rowEmail ? hashOwnerId(rowEmail) : '',
+        isOwner,
+        title: typeof row.title === 'string' ? row.title : '',
+        kind: VALID_KINDS.has(row.kind) ? row.kind : 'star',
+        mood: VALID_MOODS.has(row.mood) ? row.mood : 'calm',
+        color: typeof row.color === 'string' ? row.color : '#ffd98a',
+        text: typeof row.text === 'string' ? row.text : '',
+        tags: Array.isArray(row.tags) ? row.tags : [],
+        authorName: typeof row.author_name === 'string' ? row.author_name : '',
+        x: Number(row.x ?? 0),
+        y: Number(row.y ?? 0),
+        photoDataUrl:
+          typeof row.photo_data_url === 'string' ? row.photo_data_url : null,
+        seed: Number(row.seed ?? 0),
+        createdAt:
+          typeof row.created_at === 'string'
+            ? row.created_at
+            : new Date().toISOString(),
+      };
+    });
 
     res.json({ ok: true, persisted: 'supabase', entries });
   } catch (err) {
@@ -257,6 +269,21 @@ app.post('/api/entries', async (req, res) => {
   }
 
   try {
+    const { data: existingRow } = await supabase
+      .from('sky_pages')
+      .select('profile_email')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (
+      existingRow &&
+      typeof existingRow.profile_email === 'string' &&
+      existingRow.profile_email.trim().toLowerCase() !== email
+    ) {
+      res.status(403).json({ ok: false, error: 'Cannot modify another user entry' });
+      return;
+    }
+
     const { error } = await supabase.from('sky_pages').upsert(
       {
         id,
