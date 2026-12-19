@@ -4,6 +4,7 @@ import { extractHashtags, type Mood, type SkyPage } from '../types/galaxy';
 
 interface ReadPageModalProps {
   page: SkyPage | null;
+  canDelete?: boolean;
   onClose: () => void;
   onTearOut: (page: SkyPage) => Promise<void>;
 }
@@ -32,6 +33,7 @@ const MoodIcon: React.FC<{ mood?: Mood }> = ({ mood }) => {
 
 export const ReadPageModal: React.FC<ReadPageModalProps> = ({
   page,
+  canDelete = false,
   onClose,
   onTearOut,
 }) => {
@@ -183,36 +185,38 @@ export const ReadPageModal: React.FC<ReadPageModalProps> = ({
             </div>
           )}
 
-          <div className="mt-4 pt-2 flex items-center justify-between gap-2">
-            {!confirmDelete ? (
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(true)}
-                className="min-h-[40px] bg-transparent border-0 p-0 font-typewriter text-xs text-[#1f2233]/50 hover:text-[#8f2c34] underline decoration-[#1f2233]/25 underline-offset-4 cursor-pointer"
-              >
-                delete
-              </button>
-            ) : (
-              <div className="flex flex-wrap items-center gap-3 font-typewriter text-xs">
-                <span className="text-[#8f2c34]">this one&apos;s gone for good. sure?</span>
+          {canDelete && (
+            <div className="mt-4 pt-2 flex items-center justify-between gap-2">
+              {!confirmDelete ? (
                 <button
                   type="button"
-                  disabled={tearing}
-                  onClick={handleDelete}
-                  className="min-h-[36px] bg-transparent border-0 p-0 font-bold text-[#8f2c34] underline underline-offset-4 cursor-pointer"
+                  onClick={() => setConfirmDelete(true)}
+                  className="min-h-[40px] bg-transparent border-0 p-0 font-typewriter text-xs text-[#1f2233]/50 hover:text-[#8f2c34] underline decoration-[#1f2233]/25 underline-offset-4 cursor-pointer"
                 >
-                  {tearing ? 'deleting...' : 'yes, delete'}
+                  delete
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(false)}
-                  className="min-h-[36px] bg-transparent border-0 p-0 text-[#1f2233]/65 underline underline-offset-4 cursor-pointer"
-                >
-                  keep it
-                </button>
-              </div>
-            )}
-          </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-3 font-typewriter text-xs">
+                  <span className="text-[#8f2c34]">this one&apos;s gone for good. sure?</span>
+                  <button
+                    type="button"
+                    disabled={tearing}
+                    onClick={handleDelete}
+                    className="min-h-[36px] bg-transparent border-0 p-0 font-bold text-[#8f2c34] underline underline-offset-4 cursor-pointer"
+                  >
+                    {tearing ? 'deleting...' : 'yes, delete'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    className="min-h-[36px] bg-transparent border-0 p-0 text-[#1f2233]/65 underline underline-offset-4 cursor-pointer"
+                  >
+                    keep it
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>
